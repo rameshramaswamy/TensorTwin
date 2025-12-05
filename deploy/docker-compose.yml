@@ -1,0 +1,176 @@
+version: "3.8"
+
+services:
+  # --- Core Infrastructure ---
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: password123
+      POSTGRES_DB: tensortwin_meta
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports: ["9000:9000", "9001:9001"]
+
+  # NEW: Message Broker
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: tensortwin-rabbitmq
+    ports:
+      - "5672:5672" # AMQP
+      - "15672:15672" # Management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # NEW: Distributed Cache
+  redis:
+    image: redis:7-alpine
+    container_name: tensortwin-redis
+    ports: ["6379:6379"]
+
+  # --- Services ---
+
+  # 1. API Gateway (Publisher)
+  api:
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.api
+    ports: ["8000:8000"]
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+      - DB_HOST=postgres
+      - MINIO_ENDPOINT=minio:9000
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # 2. CPU Worker (Consumer: Raw -> Publisher: Aligned)
+  cpu-worker:
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.cpu_worker
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+      - MINIO_ENDPOINT=minio:9000
+    deploy:
+      replicas: 2 # Scale this up easily!
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  # NEW: MLflow Tracking Server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.3.0
+    container_name: tensortwin-mlflow
+    ports: ["5000:5000"]
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql://admin:password123@postgres:5432/tensortwin_meta
+      MLFLOW_ARTIFACT_ROOT: s3://mlflow-bucket/
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+    command: mlflow server --backend-store-uri postgresql://admin:password123@postgres:5432/tensortwin_meta --default-artifact-root s3://mlflow-bucket/ --host 0.0.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+  # NEW: NVIDIA Triton Inference Server
+  triton:
+    image: nvcr.io/nvidia/tritonserver:23.04-py3
+    container_name: tensortwin-triton
+    ports:
+      - "8001:8001" # gRPC
+      - "8002:8002" # HTTP
+      - "8003:8003" # Metrics
+    volumes:
+      - ./triton_model_repo:/models
+    command:
+      [
+        "tritonserver",
+        "--model-repository=/models",
+        "--strict-model-config=false",
+      ]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # NEW: Nginx Gateway (Entry Point)
+  nginx:
+    image: nginx:latest
+    container_name: tensortwin-gateway
+    ports: ["80:80"]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - api
+  # 3. GPU Worker (Consumer: Aligned -> Database)
+  gpu-worker:
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.gpu_worker
+    environment:
+      - RABBITMQ_HOST=rabbitmq
+      - MILVUS_HOST=milvus
+      - MINIO_ENDPOINT=minio:9000
+      - CUDA_VISIBLE_DEVICES=all
+      - TRITON_HOST=triton
+      - TRITON_PORT=8001
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      milvus:
+        condition: service_started
+
+  # --- Vector DB (Milvus) ---
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.5
+    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+
+  minio-milvus:
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    command: minio server /minio_data
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+
+  milvus:
+    image: milvusdb/milvus:v2.3.0
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio-milvus:9000
+    depends_on:
+      - etcd
+      - minio-milvus

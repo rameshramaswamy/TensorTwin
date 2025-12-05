@@ -1,0 +1,24 @@
+# Core
+pydantic
+pydantic-settings
+sqlalchemy
+psycopg2-binary
+minio
+pymilvus
+
+# Compute / ML
+torch
+torchvision
+numpy
+opencv-python-headless
+Pillow
+facenet-pytorch  # For robust, pure-PyTorch Face Detection (MTCNN)
+timm             # PyTorch Image Models (Base Architectures)
+tenacity
+prometheus-fastapi-instrumentator
+python-multipart
+pika
+redis
+structlog
+tenacity
+msgpack
